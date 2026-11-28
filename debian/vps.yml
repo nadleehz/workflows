@@ -9,7 +9,11 @@ checks:
   args:
     - name: pub
       pattern: ".+" # value match regex
-    - name: no_docker
+      help: "SSH public key added to user veda's authorized_keys (required)"
+    - name: install_docker
+      help: "set to 1 to install Docker and add veda to the docker group (default: skipped)"
+    - name: install_nginx
+      help: "set to 1 to install nginx + stream module, open 443/tcp, and grant www-data access (default: skipped)"
 
 
 jobs:
@@ -26,25 +30,30 @@ jobs:
       - name: install software
         run: |
           apt update
-          apt -y install curl vim ufw nginx libnginx-mod-stream
+          apt -y install curl vim ufw
           ufw allow ssh
-          ufw allow 443/tcp
           ufw enable
 
-          if [[ -n "${no_docker}" ]]; then
-            echo "skip docker installation"
-            exit 0
+          if [[ "${install_nginx}" == "1" ]]; then
+            apt -y install nginx libnginx-mod-stream
+            ufw allow 443/tcp
+          else
+            echo "skip nginx installation (set -a install_nginx=1 to install)"
           fi
 
-          if which docker >/dev/null 2>&1; then
-            echo "Docker command exists."
-          else
-            echo "install docker"
-            apt remove -y $(dpkg --get-selections docker.io docker-compose docker-doc podman-docker containerd runc | cut -f1) || true
+          if [[ "${install_docker}" == "1" ]]; then
+            if which docker >/dev/null 2>&1; then
+              echo "Docker command exists."
+            else
+              echo "install docker"
+              apt remove -y $(dpkg --get-selections docker.io docker-compose docker-doc podman-docker containerd runc | cut -f1) || true
 
-            curl -fsSL https://get.docker.com -o get-docker.sh
-            chmod +x get-docker.sh
-            ./get-docker.sh
+              curl -fsSL https://get.docker.com -o get-docker.sh
+              chmod +x get-docker.sh
+              ./get-docker.sh
+            fi
+          else
+            echo "skip docker installation (set -a install_docker=1 to install)"
           fi
 
       - name: add Users
@@ -56,18 +65,23 @@ jobs:
             adduser veda
           fi
           usermod -aG sudo veda
-          
-          if [[ -n "${no_docker}" ]]; then
-            echo "skip docker group"
-          else
+
+          if [[ "${install_docker}" == "1" ]]; then
             usermod -aG docker veda
+          else
+            echo "skip docker group"
           fi
           usermod -aG systemd-journal veda
           usermod -aG adm veda
-          usermod -aG www-data veda
-          chown -R root:www-data /var/www
-          chmod -R 775 /var/www
-          find /var/www -type d -exec chmod g+s {} \;
+
+          if [[ "${install_nginx}" == "1" ]]; then
+            usermod -aG www-data veda
+            chown -R root:www-data /var/www
+            chmod -R 775 /var/www
+            find /var/www -type d -exec chmod g+s {} \;
+          else
+            echo "skip nginx group"
+          fi
 
           sudo -u veda mkdir -p /home/veda/.ssh
           sudo -u veda chmod 700 /home/veda/.ssh
@@ -76,4 +90,3 @@ jobs:
       - name: clean up
         run: |
           echo "clean up done"
-
