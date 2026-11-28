@@ -6,8 +6,6 @@ checks:
   private-key: false
   requires-root: true
   args:
-    - name: phase
-      help: "optional: 'upgrade' (after the first reboot) or 'cleanup' (after the second reboot); default: prepare"
     - name: mask_tmp
       help: "set to 0 to keep the default tmpfs /tmp; default: mask tmp.mount on cleanup"
 
@@ -21,39 +19,76 @@ jobs:
           current="${VERSION_CODENAME:-}"
           echo "current release: ${current} (${VERSION_ID:-})"
 
-          do_prepare() {
-            echo "=== phase: prepare ==="
-            apt update
-            apt -y upgrade
-            apt -y full-upgrade
-            apt --purge -y autoremove
-            echo
-            echo "Current release is fully up to date."
-            echo "Now reboot the host, then re-run this workflow with -a phase=upgrade"
-          }
+          STATE_DIR=/var/lib/debian-upgrade
+          STATE_FILE="${STATE_DIR}/state"
 
-          do_upgrade() {
-            echo "=== phase: upgrade ==="
-            if [[ -z "$current" ]]; then
-              echo "cannot determine current release codename from /etc/os-release"
-              exit 1
-            fi
+          # ---- cached status from the previous run ----
+          STAGE=""; FROM=""; TO=""; BOOT_ID=""
+          if [[ -f "$STATE_FILE" ]]; then
+            . "$STATE_FILE"
+          fi
+          echo "cached state: ${STAGE:-none} (${FROM:-?} -> ${TO:-?})"
 
+          # ---- live system checks ----
+          boot_id="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+          echo "current boot id: ${boot_id}"
+
+          # target: reuse the state file's TO, else the next release from the mapping
+          target="${TO}"
+          if [[ -z "$target" ]]; then
             case "$current" in
               bullseye) target=bookworm ;;
               bookworm) target=trixie ;;
               trixie) target=forky ;;
               *) target="" ;;
             esac
+          fi
+
+          # did a previous upgrade already rewrite the apt sources?
+          sources_done=0
+          if [[ -n "$target" ]] && grep -rq "$target" /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null; then
+            sources_done=1
+          fi
+
+          do_prepare() {
+            echo "=== stage: prepare ==="
+            apt update
+            apt -y upgrade
+            apt -y full-upgrade
+            apt --purge -y autoremove
+
+            if [[ -z "$target" ]]; then
+              echo "no known next release for ${current}, cannot proceed"
+              exit 1
+            fi
+
+            mkdir -p "$STATE_DIR"
+            {
+              echo "STAGE=prepared"
+              echo "FROM=${current}"
+              echo "TO=${target}"
+              echo "BOOT_ID=${boot_id}"
+            } > "$STATE_FILE"
+            echo
+            echo "Current release is fully up to date (next: ${target})."
+            echo "Now reboot the host, then re-run this workflow (no args needed)"
+          }
+
+          do_upgrade() {
+            echo "=== stage: upgrade ${current} -> ${target} ==="
+            if [[ -z "$current" ]]; then
+              echo "cannot determine current release codename from /etc/os-release"
+              exit 1
+            fi
             if [[ -z "$target" ]]; then
               echo "no known next release for ${current}, cannot auto-select target"
               exit 1
             fi
             if [[ "$target" == "$current" ]]; then
-              echo "target ${target} equals the current release, nothing to do"
+              echo "target ${target} equals the current release, nothing to upgrade"
               exit 1
             fi
-            echo "target release: ${target}"
+            from_codename="$current"
 
             # only upgrade to an officially released version
             echo "checking ${target} release status..."
@@ -83,7 +118,7 @@ jobs:
             if [[ ${#non_debian[@]} -gt 0 ]]; then
               echo "ERROR: found non-Debian packages (docker-ce family ignored):"
               printf '  %s\n' "${non_debian[@]}"
-              echo "remove them, then re-run with -a phase=upgrade"
+              echo "remove them, then re-run this workflow"
               exit 1
             fi
             echo "no non-Debian packages found (besides docker)"
@@ -92,7 +127,7 @@ jobs:
             docker_updated=0
             for f in /etc/apt/sources.list.d/*docker*.list /etc/apt/sources.list.d/*docker*.sources; do
               [[ -f "$f" ]] || continue
-              cp "$f" "$f.bak"
+              [[ -f "$f.bak" ]] || cp "$f" "$f.bak"
               sed -i "s/${current}/${target}/g" "$f"
               echo "updated docker repo file: $f"
               docker_updated=1
@@ -104,7 +139,7 @@ jobs:
             # 3. debian sources: classic sources.list, deb822 files, sources.list.d
             for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian*.list /etc/apt/sources.list.d/debian*.sources; do
               [[ -f "$f" ]] || continue
-              cp "$f" "$f.bak"
+              [[ -f "$f.bak" ]] || cp "$f" "$f.bak"
               sed -i "s/${current}/${target}/g" "$f"
               echo "updated apt source file: $f"
             done
@@ -129,13 +164,22 @@ jobs:
             echo
             echo "upgrade to ${target} finished: ${PRETTY_NAME:-${VERSION_ID:-}}"
             echo "existing config files (e.g. sshd_config) were kept."
+
+            mkdir -p "$STATE_DIR"
+            {
+              echo "STAGE=upgraded"
+              echo "FROM=${from_codename}"
+              echo "TO=${target}"
+              echo "BOOT_ID=${boot_id}"
+            } > "$STATE_FILE"
+
             echo
             echo "Now reboot the host - it may take longer than usual to accept ssh connections."
-            echo "Then re-run this workflow with -a phase=cleanup"
+            echo "Then re-run this workflow (no args needed)"
           }
 
           do_cleanup() {
-            echo "=== phase: cleanup ==="
+            echo "=== stage: cleanup ==="
 
             # recover sysctl.conf moved by the upgrade
             if [[ -f /etc/sysctl.conf.dpkg-bak ]]; then
@@ -161,12 +205,33 @@ jobs:
             rm -f /etc/apt/sources.list.d/debian*.bak /etc/apt/sources.list.d/*docker*.bak
 
             apt --purge -y autoremove
-            echo "cleanup done"
+
+            rm -f "$STATE_FILE"
+            rmdir "$STATE_DIR" 2>/dev/null || true
+            echo "upgrade to ${target} complete"
           }
 
-          case "${phase}" in
-            ""|prepare) do_prepare ;;
-            upgrade) do_upgrade ;;
-            cleanup) do_cleanup ;;
-            *) echo "unknown phase: ${phase}"; exit 1 ;;
-          esac
+          # ---- decide which stage to run: cached status + live checks ----
+          if [[ -z "$STAGE" ]]; then
+            if [[ "$sources_done" -eq 1 || "$current" == "$target" ]]; then
+              echo "no state file, but the upgrade looks in progress - resuming at the upgrade stage"
+              do_upgrade
+            else
+              do_prepare
+            fi
+          elif [[ "$STAGE" == "prepared" ]]; then
+            if [[ -n "$BOOT_ID" && "$boot_id" == "$BOOT_ID" ]]; then
+              echo "already prepared; reboot the host first, then re-run this workflow (no args needed)"
+            else
+              do_upgrade
+            fi
+          elif [[ "$STAGE" == "upgraded" ]]; then
+            if [[ -n "$BOOT_ID" && "$boot_id" == "$BOOT_ID" ]]; then
+              echo "already upgraded; reboot the host first, then re-run this workflow (no args needed)"
+            else
+              do_cleanup
+            fi
+          else
+            echo "unknown state in ${STATE_FILE}: ${STAGE}"
+            exit 1
+          fi
