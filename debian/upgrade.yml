@@ -50,6 +50,30 @@ jobs:
             sources_done=1
           fi
 
+          # is a reboot required to continue (kernel/services upgraded since boot)?
+          check_reboot_needed() {
+            # canonical flag file, cleared on every boot
+            [[ -f /var/run/reboot-required ]] && return 0
+
+            # needrestart -k exits 3 when the running kernel is outdated
+            if command -v needrestart >/dev/null 2>&1; then
+              needrestart -k >/dev/null 2>&1
+              rc=$?
+              if [[ "$rc" -eq 3 ]]; then
+                return 0
+              fi
+            fi
+
+            # fallback: compare the running kernel against installed linux-image packages
+            running_ver="$(dpkg-query -W -f='${Version}' "linux-image-$(uname -r)" 2>/dev/null || true)"
+            latest="$(dpkg-query -W -f='${Version}\n' 'linux-image-[0-9]*' 2>/dev/null | sort -V | tail -1)"
+            if [[ -n "$latest" && ( -z "$running_ver" || "$running_ver" != "$latest" ) ]]; then
+              return 0
+            fi
+
+            return 1
+          }
+
           do_prepare() {
             echo "=== stage: prepare ==="
             apt update
@@ -70,8 +94,13 @@ jobs:
               echo "BOOT_ID=${boot_id}"
             } > "$STATE_FILE"
             echo
-            echo "Current release is fully up to date (next: ${target})."
-            echo "Now reboot the host, then re-run this workflow (no args needed)"
+            if check_reboot_needed; then
+              echo "Current release is fully up to date (next: ${target})."
+              echo "A reboot is required - reboot the host, then re-run this workflow (no args needed)"
+            else
+              echo "No reboot required - continuing with the upgrade stage"
+              do_upgrade
+            fi
           }
 
           do_upgrade() {
@@ -174,8 +203,13 @@ jobs:
             } > "$STATE_FILE"
 
             echo
-            echo "Now reboot the host - it may take longer than usual to accept ssh connections."
-            echo "Then re-run this workflow (no args needed)"
+            if check_reboot_needed; then
+              echo "A reboot is required - reboot the host (it may take longer than usual to accept ssh),"
+              echo "then re-run this workflow (no args needed)"
+            else
+              echo "No reboot required - finishing with the cleanup stage"
+              do_cleanup
+            fi
           }
 
           do_cleanup() {
@@ -220,14 +254,14 @@ jobs:
               do_prepare
             fi
           elif [[ "$STAGE" == "prepared" ]]; then
-            if [[ -n "$BOOT_ID" && "$boot_id" == "$BOOT_ID" ]]; then
-              echo "already prepared; reboot the host first, then re-run this workflow (no args needed)"
+            if [[ -n "$BOOT_ID" && "$boot_id" == "$BOOT_ID" ]] && check_reboot_needed; then
+              echo "already prepared and a reboot is required; reboot the host first, then re-run this workflow (no args needed)"
             else
               do_upgrade
             fi
           elif [[ "$STAGE" == "upgraded" ]]; then
-            if [[ -n "$BOOT_ID" && "$boot_id" == "$BOOT_ID" ]]; then
-              echo "already upgraded; reboot the host first, then re-run this workflow (no args needed)"
+            if [[ -n "$BOOT_ID" && "$boot_id" == "$BOOT_ID" ]] && check_reboot_needed; then
+              echo "already upgraded and a reboot is required; reboot the host first, then re-run this workflow (no args needed)"
             else
               do_cleanup
             fi
