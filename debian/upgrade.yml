@@ -1,0 +1,172 @@
+name: "Debian Upgrade"
+
+working-dir: /tmp/debian-upgrade
+
+checks:
+  private-key: false
+  requires-root: true
+  args:
+    - name: phase
+      help: "optional: 'upgrade' (after the first reboot) or 'cleanup' (after the second reboot); default: prepare"
+    - name: mask_tmp
+      help: "set to 0 to keep the default tmpfs /tmp; default: mask tmp.mount on cleanup"
+
+jobs:
+  os-info:
+    steps:
+      - name: upgrade debian
+        run: |
+          set -e
+          . /etc/os-release
+          current="${VERSION_CODENAME:-}"
+          echo "current release: ${current} (${VERSION_ID:-})"
+
+          do_prepare() {
+            echo "=== phase: prepare ==="
+            apt update
+            apt -y upgrade
+            apt -y full-upgrade
+            apt --purge -y autoremove
+            echo
+            echo "Current release is fully up to date."
+            echo "Now reboot the host, then re-run this workflow with -a phase=upgrade"
+          }
+
+          do_upgrade() {
+            echo "=== phase: upgrade ==="
+            if [[ -z "$current" ]]; then
+              echo "cannot determine current release codename from /etc/os-release"
+              exit 1
+            fi
+
+            case "$current" in
+              bullseye) target=bookworm ;;
+              bookworm) target=trixie ;;
+              trixie) target=forky ;;
+              *) target="" ;;
+            esac
+            if [[ -z "$target" ]]; then
+              echo "no known next release for ${current}, cannot auto-select target"
+              exit 1
+            fi
+            if [[ "$target" == "$current" ]]; then
+              echo "target ${target} equals the current release, nothing to do"
+              exit 1
+            fi
+            echo "target release: ${target}"
+
+            # only upgrade to an officially released version
+            echo "checking ${target} release status..."
+            release_suite="$(curl -fsSL "https://deb.debian.org/debian/dists/${target}/Release" 2>/dev/null | awk -F': ' '/^Suite/ {print $2; exit}')"
+            if [[ "$release_suite" != "stable" && "$release_suite" != "oldstable" ]]; then
+              echo "target ${target} is not an officially released version (suite: ${release_suite:-unknown})"
+              echo "not upgrading"
+              exit 1
+            fi
+            echo "${target} is officially released (suite: ${release_suite})"
+
+            # 1. check for non-Debian packages (docker-ce family is allowed)
+            echo "checking for non-Debian packages..."
+            non_debian=()
+            while IFS= read -r line; do
+              [[ -n "$line" ]] || continue
+              pkg="${line%%/*}"
+              case "$pkg" in
+                docker-ce|docker-ce-cli|containerd.io|docker-buildx-plugin|docker-compose-plugin)
+                  echo "ignoring docker package: ${pkg}"
+                  ;;
+                *)
+                  non_debian+=("$pkg")
+                  ;;
+              esac
+            done < <(apt list '?narrow(?installed, ?not(?origin(Debian)))' 2>/dev/null | tail -n +2)
+            if [[ ${#non_debian[@]} -gt 0 ]]; then
+              echo "ERROR: found non-Debian packages (docker-ce family ignored):"
+              printf '  %s\n' "${non_debian[@]}"
+              echo "remove them, then re-run with -a phase=upgrade"
+              exit 1
+            fi
+            echo "no non-Debian packages found (besides docker)"
+
+            # 2. docker-ce repository
+            docker_updated=0
+            for f in /etc/apt/sources.list.d/*docker*.list /etc/apt/sources.list.d/*docker*.sources; do
+              [[ -f "$f" ]] || continue
+              cp "$f" "$f.bak"
+              sed -i "s/${current}/${target}/g" "$f"
+              echo "updated docker repo file: $f"
+              docker_updated=1
+            done
+            if [[ "$docker_updated" -eq 0 ]]; then
+              echo "no docker repo file found in /etc/apt/sources.list.d, skipping"
+            fi
+
+            # 3. debian sources: classic sources.list, deb822 files, sources.list.d
+            for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian*.list /etc/apt/sources.list.d/debian*.sources; do
+              [[ -f "$f" ]] || continue
+              cp "$f" "$f.bak"
+              sed -i "s/${current}/${target}/g" "$f"
+              echo "updated apt source file: $f"
+            done
+
+            # warn about third-party files we did not touch
+            for f in /etc/apt/sources.list.d/*; do
+              [[ -f "$f" ]] || continue
+              base="$(basename "$f")"
+              case "$base" in
+                debian*|*docker*) ;;
+                *) echo "NOTE: third-party apt source not changed, review manually: $f" ;;
+              esac
+            done
+
+            apt update
+
+            # 4. minimal then full upgrade, keep existing config files (sshd_config etc.)
+            DEBIAN_FRONTEND=noninteractive apt -y -o Dpkg::Options::="--force-confold" upgrade --without-new-pkgs
+            DEBIAN_FRONTEND=noninteractive apt -y -o Dpkg::Options::="--force-confold" full-upgrade
+
+            . /etc/os-release
+            echo
+            echo "upgrade to ${target} finished: ${PRETTY_NAME:-${VERSION_ID:-}}"
+            echo "existing config files (e.g. sshd_config) were kept."
+            echo
+            echo "Now reboot the host - it may take longer than usual to accept ssh connections."
+            echo "Then re-run this workflow with -a phase=cleanup"
+          }
+
+          do_cleanup() {
+            echo "=== phase: cleanup ==="
+
+            # recover sysctl.conf moved by the upgrade
+            if [[ -f /etc/sysctl.conf.dpkg-bak ]]; then
+              if [[ ! -f /etc/sysctl.d/sysctl.conf ]]; then
+                mv /etc/sysctl.conf.dpkg-bak /etc/sysctl.d/sysctl.conf
+                sysctl --system
+                echo "recovered /etc/sysctl.conf.dpkg-bak -> /etc/sysctl.d/sysctl.conf"
+              else
+                echo "NOTE: both /etc/sysctl.d/sysctl.conf and /etc/sysctl.conf.dpkg-bak exist, merge manually"
+              fi
+            fi
+
+            # mask tmp.mount (keep /tmp on disk) unless disabled
+            if [[ "${mask_tmp}" != "0" ]]; then
+              systemctl mask tmp.mount
+              echo "tmp.mount masked (applies after reboot)"
+            else
+              echo "tmp.mount left as-is (mask_tmp=0)"
+            fi
+
+            # remove the backups created by this workflow
+            rm -f /etc/apt/sources.list.bak
+            rm -f /etc/apt/sources.list.d/debian*.bak /etc/apt/sources.list.d/*docker*.bak
+
+            apt --purge -y autoremove
+            echo "cleanup done"
+          }
+
+          case "${phase}" in
+            ""|prepare) do_prepare ;;
+            upgrade) do_upgrade ;;
+            cleanup) do_cleanup ;;
+            *) echo "unknown phase: ${phase}"; exit 1 ;;
+          esac
