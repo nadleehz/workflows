@@ -7,9 +7,6 @@ env:
 checks:
   private-key: false
   args:
-    - name: pub
-      pattern: ".+" # value match regex
-      help: "SSH public key added to user veda's authorized_keys (required)"
     - name: install_docker
       help: "set to 1 to install Docker and add veda to the docker group (default: skipped)"
     - name: install_nginx
@@ -26,7 +23,13 @@ jobs:
             echo "Error: This script must be run as root or with sudo."
             exit 1
           fi
-          echo "pub key: ${pub}"
+      - name: read ssh pub key
+        script: |
+          const pub = core.readLine('SSH public key for user veda: ')
+          if (!pub || pub.trim() == '') {
+            throw new Error('no public key provided')
+          }
+          file.writeFile('/tmp/vps-setup/pub.key', pub.trim())
       - name: install software
         run: |
           apt update
@@ -58,6 +61,13 @@ jobs:
 
       - name: add Users
         run: |
+          pub="$(cat /tmp/vps-setup/pub.key)"
+          rm -f /tmp/vps-setup/pub.key
+          if [[ -z "${pub}" ]]; then
+            echo "Error: no public key found"
+            exit 1
+          fi
+
           if id "veda" &>/dev/null; then
             echo "User veda already exists"
           else
