@@ -1,0 +1,94 @@
+name: "docker cleanup"
+
+working-dir: /tmp/docker-cleanup
+
+checks:
+  requires-root: false
+  args:
+    - name: pattern
+      help: "image name/tag/repo filter pattern (e.g. 'my-app/*', 'nginx', '*:old-tag')"
+      pattern: "\\S+"
+    - name: dry_run
+      help: "set to 1 to only list matching images without removing (default 0)"
+      pattern: "(0|1)"
+    - name: force
+      help: "set to 1 to pass --force to docker rmi (default 0, fails on running containers)"
+      pattern: "(0|1)"
+
+jobs:
+  cleanup-images:
+    steps:
+      - name: list-images
+        script: |
+          const pattern = args.get('pattern')
+          const dryRun = args.get('dry_run') === '1'
+          const force = args.get('force') === '1'
+
+          let cmd = core.runCmd("docker", ["images", "--format", "{{json .}}"])
+          if (cmd.status != 0) {
+            throw new Error("list docker images failed: " + cmd.stderr)
+          }
+
+          const lines = cmd.stdout.trim().split('\n')
+          const matched = []
+
+          for (let line of lines) {
+            line = line.trim()
+            if (!line) continue
+            const img = JSON.parse(line)
+            // match by repo:tag or repo alone
+            const repoTag = img.Repository + ":" + img.Tag
+            const repoOnly = img.Repository
+            if (repoTag.includes(pattern) || repoOnly.includes(pattern)) {
+              matched.push(img)
+            }
+          }
+
+          if (matched.length === 0) {
+            console.log("no images matched pattern: " + pattern)
+            return
+          }
+
+          console.log("matched " + matched.length + " images:")
+          for (let img of matched) {
+            console.log("  " + img.Repository + ":" + img.Tag + "  " + img.ID + "  " + img.Size)
+          }
+
+          if (dryRun) {
+            console.log("dry-run: no images were removed")
+            return
+          }
+
+          let removed = 0
+          let failed = 0
+          for (let img of matched) {
+            const args = ["rmi"]
+            if (force) {
+              args.push("--force")
+            }
+            args.push(img.ID)
+            let ret = core.runCmd("docker", args)
+            if (ret.status != 0) {
+              console.log("failed to remove " + img.Repository + ":" + img.Tag + ": " + ret.stderr)
+              failed++
+            } else {
+              console.log("removed " + img.Repository + ":" + img.Tag)
+              removed++
+            }
+          }
+
+          console.log("removed " + removed + " images" + (failed > 0 ? ", " + failed + " failed" : ""))
+
+      - name: dangling-cleanup
+        script: |
+          let cmd = core.runCmd("docker", ["image", "prune", "--force", "--all"])
+          if (cmd.status != 0) {
+            console.log("dangling cleanup failed: " + cmd.stderr)
+          } else {
+            const output = cmd.stdout.trim()
+            if (output) {
+              console.log("dangling images cleaned: " + output)
+            } else {
+              console.log("no dangling images to clean")
+            }
+          }
